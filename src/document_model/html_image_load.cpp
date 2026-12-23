@@ -36,25 +36,51 @@ bool RunImageSourceTask(JSContext* cx, unsigned argc, JS::Value* vp) {
   auto args = JS::CallArgsFromVp(argc, vp);
   auto* state = static_cast<State*>(js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
   if (!state) { args.rval().setUndefined(); return true; }
-  const auto keys = std::move(state->pendingImageKeys);
-  state->pendingImageKeys.clear();
-  for (const auto& key : keys) ImageSourceChanged(*state, key);
+  auto pending = std::move(state->pendingImages);
+  state->pendingImages.clear();
+  for (auto& item : pending) {
+    if (JS_IsExceptionPending(cx)) break;
+    ImageSourceChanged(*state, item.key);
+  }
+  if (JS_IsExceptionPending(cx)) return false;
   args.rval().setUndefined();
   return true;
 }
 void QueueImageSourceImpl(State& state, NodeKey key) {
-  for (const auto& pending : state.pendingImageKeys)
-    if (Same(pending, key)) return;
-  state.pendingImageKeys.push_back(key);
-  if (state.pendingImageKeys.size() != 1) return;
+  NodeSnapshot node;
+  if (state.model.Inspect(key, &node).code != ErrorCode::None ||
+      std::strcmp(node.interface_name, "HTMLImageElement") != 0 ||
+      !Same(node.owner_document, state.main))
+    return;
+  Wrapper* existing = state.Find(key);
+  for (auto& pending : state.pendingImages) {
+    if (Same(pending.key, key)) {
+      if (!pending.image && existing && existing->object) {
+        pending.image = std::make_unique<JS::PersistentRootedObject>(state.cx, existing->object);
+      }
+      return;
+    }
+  }
+  PendingImage item;
+  item.key = key;
+  if (existing && existing->object) {
+    item.image = std::make_unique<JS::PersistentRootedObject>(state.cx, existing->object);
+  }
+  state.pendingImages.push_back(std::move(item));
+  if (state.pendingImages.size() != 1) return;
   JSContext* cx = state.cx;
   JS::RootedFunction fn(cx, js::NewFunctionWithReserved(cx, RunImageSourceTask, 0, 0,
                                                         "Image source task"));
-  if (!fn) return;
+  if (!fn) {
+    JS_ClearPendingException(cx);
+    state.pendingImages.clear();
+    return;
+  }
   JS::RootedObject callback(cx, JS_GetFunctionObject(fn));
   js::SetFunctionNativeReserved(callback, 0, JS::PrivateValue(&state));
   if (!state.environment.PostTask(callback)) {
-    state.pendingImageKeys.clear();
+    JS_ClearPendingException(cx);
+    state.pendingImages.clear();
   }
 }
 // The outcome, on the owning thread at a task boundary.
@@ -99,12 +125,15 @@ void OrphanImageRequests(State& state, bool settle) {
     request->image.reset();
   }
   state.imageRequests.clear();
+  state.pendingImages.clear();
   state.imageLoadBlockers = 0;
 }
 void ImageSourceChanged(State& state, NodeKey key) {
   NodeSnapshot node;
-  if (!state.Check(state.model.Inspect(key, &node)) ||
-      std::strcmp(node.interface_name, "HTMLImageElement")) return;
+  if (state.model.Inspect(key, &node).code != ErrorCode::None ||
+      std::strcmp(node.interface_name, "HTMLImageElement") != 0 ||
+      !Same(node.owner_document, state.main))
+    return;
   JSContext* cx = state.cx;
   JSAutoRealm realm(cx, state.page);
   JS::RootedValue element(cx);
@@ -119,21 +148,27 @@ void ImageSourceChanged(State& state, NodeKey key) {
   entry->imageMime.clear();
   entry->imageBytes.clear();
   std::optional<DomString> src;
-  if (!state.Check(state.model.GetAttribute(key, u"src", &src))) return;
+  if (state.model.GetAttribute(key, u"src", &src).code != ErrorCode::None) {
+    entry->imageComplete = true;
+    return;
+  }
   if (!src) { entry->imageComplete = true; return; }
   std::string href, referer;
   DocumentSnapshot document;
   JS::RootedValue base(cx), source(cx);
   // Firefox does not resolve src="" against the document. The original async
   // port delivers this empty-URL failure as a later error event without a fetch.
-  if (!src->empty() && state.Check(state.model.InspectDocument(node.owner_document, &document)) &&
+  if (!src->empty() &&
+      state.model.InspectDocument(node.owner_document, &document).code == ErrorCode::None &&
       (document.url ? Value(cx, DomStringView(*document.url), &base) : state.environment.URL(&base)) &&
       Value(cx, DomStringView(*src), &source)) {
     JS::RootedString baseString(cx, base.toString()), sourceString(cx, source.toString());
     std::string raw;
     if (!ToUTF8(cx, baseString, &referer) || !ToUTF8(cx, sourceString, &raw) ||
-        !state.Check(ReadHyperlink(raw, referer, HyperlinkField::Href, &href))) href.clear();
+        ReadHyperlink(raw, referer, HyperlinkField::Href, &href).code != ErrorCode::None)
+      href.clear();
   }
+  if (JS_IsExceptionPending(cx)) return;
   // An inactive (retired) document loads no image and fires nothing.
   if (!state.imageLoad) { entry->imageComplete = true; return; }
   const bool blocking = Same(node.owner_document, state.main);

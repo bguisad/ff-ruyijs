@@ -58,12 +58,51 @@ bool Serve(JSContext* cx, TopLevel& top,
     errors.BeginRequest();
     hostValues.Begin();
     scheduling.BeginRequest();
+    // Extract top-level RPC "id" and "op" in C++ before any JS allocation, so
+    // an exhausted JS heap never turns a reply into {"id": null} or EOF.
+    const std::string rawIdJson = ExtractRequestIdJson(frame);
+    const std::string rawOp = ExtractRequestOp(frame);
+    ExceptionReport fallbackReport;
+    bool hasFallbackReport = false;
     JS::RootedObject request(cx);
     JS::RootedValue id(cx, JS::NullValue()), value(cx);
     std::string operation;
     bool closing = false;
     bool success = ParseRequest(cx, frame, &request);
-    if (success) success = JS_GetProperty(cx, request, "id", &id);
+    if (!success) {
+      if (rawOp == "close" && rawIdJson != "null") {
+        JS_ClearPendingException(cx);
+        checkpoint(cx);
+        JS_ClearPendingException(cx);
+        hostValues.Finish(true);
+        pipe.Write(EncodeFallbackOkUndefinedFrame(rawIdJson));
+        return true;
+      }
+      if (rawOp == "collect" && rawIdJson != "null") {
+        JS_ClearPendingException(cx);
+        CollectGarbage(cx, &value);
+        JS_ClearPendingException(cx);
+        success = ParseRequest(cx, frame, &request);
+      }
+    }
+    auto recordFailure = [&]() {
+      success = false;
+      if (!Failure(cx, &value)) {
+        fallbackReport = CaptureFailureReport(cx);
+        hasFallbackReport = true;
+      }
+    };
+    if (!success) {
+      fallbackReport = CaptureFailureReport(cx);
+      hasFallbackReport = true;
+    }
+    if (success) {
+      success = JS_GetProperty(cx, request, "id", &id);
+      if (!success) {
+        fallbackReport = CaptureFailureReport(cx);
+        hasFallbackReport = true;
+      }
+    }
     if (success && !(id.isNumber() || id.isString())) {
       id.setNull();
       JS_ReportErrorASCII(cx, "RPC id must be a number or string");
@@ -77,14 +116,18 @@ bool Serve(JSContext* cx, TopLevel& top,
       scheduling.Freeze();
     }
     if (success && operation == "eval") {
-      if (!EvalRequest(cx, page, request, hostValues, checkpoint, &value, &success)) return false;
+      if (!EvalRequest(cx, page, request, hostValues, checkpoint, &value, &success)) {
+        success = false;
+        fallbackReport = CaptureFailureReport(cx);
+        hasFallbackReport = true;
+      }
     } else if(success && operation=="locals") {
       JS::RootedValue global(cx, JS::ObjectValue(*page));
       success=hostValues.Encode(global,false,&value);
-      if(!success&&!Failure(cx,&value))return false;
+      if(!success) recordFailure();
     } else if(success && operation=="host_value") {
       success=hostValues.Request(request,&value);
-      if(!success&&!Failure(cx,&value))return false;
+      if(!success) recordFailure();
     } else if (success && (operation == "expose" || operation == "set" ||
                            operation == "expose_data" || operation == "native")) {
       JS::RootedValue nameValue(cx);
@@ -118,66 +161,64 @@ bool Serve(JSContext* cx, TopLevel& top,
       }
       else if (success) success = JS_GetProperty(cx, request, "value", &input) &&
           (operation == "expose_data" ? bridge.ExposeData(binding, input) : bridge.Set(binding, input));
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && (operation == "configure" || operation == "defaults")) {
       success = environment.Request(operation, request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "configure_random") {
       success = ConfigureRandom(cx, page, request, environment.Frozen(), &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "configure_crypto_replay") {
       success = pages.ConfigureCrypto(request, environment.Frozen(), &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "crypto_replay_status") {
       success = pages.CryptoStatus(&value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "document_start") {
       success = pages.DocumentStartRequest(request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "event_loop") {
       success = scheduling.Request(request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "timer_realm") {
       success = scheduling.TimerRealm(page, request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "resource") {
       success = resources.Request(request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "cookies") {
       success = CookieRequest(cx, top.Active().navigatorNetwork->Resources(), request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "console") {
       success = console.Request(request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "api_log") {
       success = monitor.Request(request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "page") {
       success = pages.Request(request, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "input") {
       success = InputRequest(cx, page, request, scheduling, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "user") {
       success = UserInputRequest(cx, top, request, scheduling, &value);
-      if (!success && !Failure(cx, &value)) return false;
+      if (!success) recordFailure();
     } else if (success && operation == "collect") {
       CollectGarbage(cx, &value);
     } else if (success && operation == "checkpoint") {
       checkpoint(cx);
-      if (JS_IsExceptionPending(cx)) {
-        success = false;
-        if (!Failure(cx, &value)) return false;
-      }
+      if (JS_IsExceptionPending(cx)) recordFailure();
     } else if (success && operation == "close") {
       closing = true;
       checkpoint(cx);
     } else {
       if (success) JS_ReportErrorASCII(cx, "Unknown ruyijs RPC operation");
-      success = false;
-      if (!Failure(cx, &value)) return false;
+      if (!hasFallbackReport) recordFailure();
     }
-    if (!Reply(cx, codec, id, success, &value, checkpoint, errors, &frame, &success)) return false;
+    if (!Reply(cx, codec, id, success, &value, checkpoint, errors, &frame, &success,
+               rawIdJson, hasFallbackReport ? &fallbackReport : nullptr))
+      return false;
     hostValues.Finish(success);
     if (!pipe.Write(frame) || closing) return true;
     if (!bridge.healthy()) return false;

@@ -74,6 +74,15 @@ void State::TakeAdoptedIdentities(State& source, const Identities& pairs) {
     }
     record = next;
   }
+  for (auto it = source.pendingImages.begin(); it != source.pendingImages.end();) {
+    const NodeKey key = Destination(pairs, it->key);
+    if (key.node) {
+      it = source.pendingImages.erase(it);
+      QueueImageSource(*this, key);
+    } else {
+      ++it;
+    }
+  }
   for (const auto& pair : pairs) source.detached.erase(pair.first);
   source.syncedRevision = syncedRevision = 0;
 }

@@ -252,11 +252,18 @@ bool Host(JSContext* cx, js::cli::OptionParser* options, Checkpoint checkpoint,
   while (pipe.Read(&frame)) {
     engine.Reap();
     errors.BeginRequest();
+    const std::string rawIdJson = ExtractRequestIdJson(frame);
+    ExceptionReport fallbackReport;
+    bool hasFallbackReport = false;
     JS::RootedObject request(cx);
     JS::RootedValue id(cx, JS::NullValue()), value(cx);
     std::string operation;
-    bool success = ParseRequest(cx, frame, &request) && JS_GetProperty(cx, request, "id", &id) &&
-                   StringProperty(cx, request, "op", &operation);
+    bool success = ParseRequest(cx, frame, &request) && JS_GetProperty(cx, request, "id", &id);
+    if (!success) {
+      fallbackReport = CaptureFailureReport(cx);
+      hasFallbackReport = true;
+    }
+    if (success) success = StringProperty(cx, request, "op", &operation);
     bool closing = false;
     if (success) {
       if (operation == "open") success = engine.Open(request, &value);
@@ -268,9 +275,14 @@ bool Host(JSContext* cx, js::cli::OptionParser* options, Checkpoint checkpoint,
         success = false;
       }
     }
-    if (!success && !FormatOperationFailure(cx, &value)) return false;
+    if (!success && !hasFallbackReport && !FormatOperationFailure(cx, &value)) {
+      fallbackReport = CaptureFailureReport(cx);
+      hasFallbackReport = true;
+    }
     if (closing) engine.Stop();
-    if (!Reply(cx, codec, id, success, &value, checkpoint, errors, &frame)) return false;
+    if (!Reply(cx, codec, id, success, &value, checkpoint, errors, &frame, nullptr,
+               rawIdJson, hasFallbackReport ? &fallbackReport : nullptr))
+      return false;
     if (!pipe.Write(frame) || closing) return true;
   }
   return true;
