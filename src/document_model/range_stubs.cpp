@@ -70,6 +70,8 @@ bool SurroundContents(State& state, Range& range, JS::HandleValue parentValue) {
   for (const auto& child : children)
     if (!state.Check(state.model.Remove(parent, child))) return false;
   if (!RangeInsertNode(state, range, parentValue)) return false;
+  // Adopted from another document, the new parent has a new key.
+  if (!NodeArgument(state, parentValue, &parent)) return false;
   if (!state.Check(state.model.Insert(parent, fragment))) return false;
   if (!Snap(state, parent, &value) || Same(value.parent, {})) return true;
   uint32_t index = 0;

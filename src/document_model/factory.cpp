@@ -91,8 +91,6 @@ void State::Rekey(const std::vector<std::pair<NodeKey, NodeKey>>& pairs) {
       if (Same(entry->key, from)) entry->key = to;
     for (FrameLink* entry = frames.get(); entry; entry = entry->next.get())
       if (Same(entry->frame, from)) entry->frame = to;
-    for (PendingImage& pending : pendingImages)
-      if (Same(pending.key, from)) pending.key = to;
     for (auto* record = tokenViews; record; record = record->weakNext) {
       if (Same(record->scope, from)) record->scope = to;
       record->revision = 0;
@@ -115,6 +113,7 @@ void State::Rekey(const std::vector<std::pair<NodeKey, NodeKey>>& pairs) {
   // Consumers may now capture the original objects from the committed keys.
   // Publish before style/frame discovery can itself allocate or change trees.
   FlushMutationNotification();
+  AdoptImageSources(*this, *this, pairs);
   // The transfer already committed; every original wrapper key must be updated
   // before asking its existing CSS associations to inspect the new document.
   for (const auto& pair : pairs) {

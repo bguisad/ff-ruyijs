@@ -24,6 +24,68 @@ for (let i = 0; i < 600000; i++) {
 keep.length
 """
 
+# Images that change document. ADOPTION runs at once, ADOPTION_LATER after the queued
+# image tasks; a document without a browsing context loads nothing, and an image taken
+# from one into the page loads there (HTMLImageElement::NodeInfoChanged).
+ADOPTION = """
+(() => {
+  const events = window.__events = {}, later = window.__later = {}, held = window.__held = [];
+  const load = (name, img, url = '/adopt/' + name + '.png') => {
+    img.onload = () => (events[name] ||= []).push('load');
+    img.onerror = () => (events[name] ||= []).push('error');
+    img.src = url;
+    return img;
+  };
+  const template = (html) => {
+    const element = document.createElement('template');
+    element.innerHTML = html;
+    return element.content;
+  };
+  const page = document.body, item = template('<p><img></p>');
+  const copy = (name, url) => {
+    const content = item.cloneNode(true);
+    held.push(load(name, content.querySelector('img'), url));
+    return content;
+  };
+  load('before', new Image());
+  page.append(copy('template-copy'));
+  for (const name of ['copy-later', 'range-insert', 'range-surround']) later[name] = copy(name);
+  later.absolute = copy('copy-absolute', location.origin + '/adopt/copy-absolute.png');
+  later.stays = copy('template-stays');
+  page.append(template('<img src="/adopt/template-parsed.png">'));
+  const parsed = new DOMParser().parseFromString('<img>', 'text/html');
+  page.append(load('dom-parser', parsed.images[0]));
+  const other = document.implementation.createHTMLDocument('');
+  document.adoptNode(load('created-document', other.createElement('img')));
+  other.body.append(load('leaves-page', new Image()));
+  // Nothing refers to this tree, and script never saw the image in it.
+  document.createElement('div').append(template('<img src="/adopt/dropped-tree.png">'));
+  load('after', new Image());
+})();
+"""
+ADOPTION_LATER = """
+(() => {
+  const later = window.__later, range = document.createRange();
+  document.body.append(later['copy-later'], later.absolute);
+  range.selectNodeContents(document.body);
+  range.insertNode(later['range-insert']);
+  range.selectNodeContents(document.body.appendChild(document.createElement('b')));
+  range.surroundContents(later['range-surround'].querySelector('img'));
+})();
+"""
+# Recorded from Firefox 160 (headless, this page over HTTP); two runs agree.
+FIREFOX_ADOPTION = {
+    "events": {
+        "after": ["load"], "before": ["load"], "copy-absolute": ["load"], "copy-later": ["load"],
+        "created-document": ["load"], "dom-parser": ["load"], "leaves-page": ["error"],
+        "range-insert": ["load"], "range-surround": ["load"], "template-copy": ["load"],
+    },
+    "requests": [
+        "after", "before", "copy-absolute", "copy-later", "created-document", "dom-parser", "dropped-tree",
+        "range-insert", "range-surround", "template-copy", "template-parsed",
+    ],
+}
+
 
 def _start_server():
     hits = []
@@ -44,6 +106,13 @@ def _start_server():
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_port}", hits
+
+
+def _advance_until(ctx, done, timeout=15.0):
+    """Drive the page until done(): a context's first request also waits for its HTTP helper to start."""
+    deadline = time.monotonic() + timeout
+    while not done() and time.monotonic() < deadline:
+        ctx.advance(50)
 
 
 def _rpc_call(pipe, req_id, op, timeout=20.0, **fields):
@@ -71,7 +140,7 @@ def main():
             """)
             ctx.collect_garbage()
             ctx.eval("document.createElement('div')")
-            ctx.advance(500)
+            _advance_until(ctx, lambda: ctx.eval("window.__pixelLoaded"))
             assert "/pixel.gif" in hits, f"unreferenced pixel dropped: {hits}"
             assert ctx.eval("window.__pixelLoaded") is True, "onload did not fire on rooted Image"
         print("ok   unreferenced (new Image()).src survives GC, fetches pixel, fires onload")
@@ -91,9 +160,13 @@ def main():
                 const bad = new Image();
                 bad.onerror = () => {{ window.__badImgErr = true; }};
                 bad.src = 'http://[::1';
+                window.__control = new Image();
+                window.__control.src = '{base}/control.png';
             """)
-            ctx.advance(400)
-            assert not hits, f"inert document unexpectedly fetched images: {hits}"
+            # The page's own image, queued last, shows that requests had time to go out.
+            _advance_until(ctx, lambda: ctx.eval("window.__control.naturalWidth > 0"))
+            ctx.advance(300)
+            assert hits == ["/control.png"], f"inert document unexpectedly fetched images: {hits}"
             assert ctx.eval("window.__badImgErr") is True, "invalid URL did not fire onerror"
         print("ok   inert <template>/createHTMLDocument skip image fetch; invalid URL fires onerror")
 
@@ -112,10 +185,45 @@ def main():
             """)
             ctx.collect_garbage()
             ctx.eval("document.createElement('span')")
-            ctx.advance(500)
+            _advance_until(ctx, lambda: ctx.eval("window.__adoptedLoaded"))
             assert "/adopted.png" in hits, f"adopted image not fetched: {hits}"
             assert ctx.eval("window.__adoptedLoaded") is True, "adopted image onload did not fire"
         print("ok   cross-document adoptNode remaps pending image cleanly")
+
+        # 3b. The same images load, and the same ones do not, as in Firefox 160
+        hits.clear()
+        with Context(timeout=20) as ctx:
+            ctx.load_page(f"{base}/", "<!doctype html><body></body>")
+            # Held by script (window.__held): a collection still drops the listeners of a node
+            # that only its detached tree refers to, a gap of its own.
+            count = "Object.keys(window.__events).length"
+            for script, loads in ((ADOPTION, 6), (ADOPTION_LATER, len(FIREFOX_ADOPTION["events"]))):
+                ctx.eval(script + "0")
+                ctx.collect_garbage()
+                ctx.eval("document.createElement('div')")
+                _advance_until(ctx, lambda: ctx.eval(count) >= loads)
+            ctx.advance(300)
+            events = json.loads(ctx.eval("JSON.stringify(window.__events)"))
+        got = {"events": events, "requests": sorted(path.split("/")[-1][:-4] for path in hits)}
+        assert got == FIREFOX_ADOPTION, f"adopted images: got {got}, Firefox 160 {FIREFOX_ADOPTION}"
+        print("ok   images adopted from template, DOMParser and created documents load as in Firefox")
+
+        # 3c. The image task belongs to the image's document, not to the realm whose setter queued it:
+        # it goes with a removed frame. It used to run on the frame's freed document model.
+        with Context(timeout=20) as ctx:
+            ctx.load_page(f"{base}/", "<!doctype html><iframe id='f'></iframe>")
+            ctx.drain_timers()
+            ctx.eval("""
+                (() => {
+                  const frame = document.getElementById('f');
+                  const img = frame.contentDocument.createElement('img');
+                  Element.prototype.setAttribute.call(img, 'src', '/removed-frame.png');
+                  frame.remove();
+                })();
+            """)
+            executed = ctx.drain_timers()["executed"]
+            assert executed == 0, f"{executed} image task(s) ran for a removed frame"
+        print("ok   a removed frame takes its queued image task with it")
 
         # 4. Engine session matches standalone Context 4 GiB GC heap cap (no 32 MiB OOM)
         with Context(timeout=30) as ctx:

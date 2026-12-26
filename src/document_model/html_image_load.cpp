@@ -36,22 +36,28 @@ bool RunImageSourceTask(JSContext* cx, unsigned argc, JS::Value* vp) {
   auto args = JS::CallArgsFromVp(argc, vp);
   auto* state = static_cast<State*>(js::GetFunctionNativeReserved(&args.callee(), 0).toPrivate());
   if (!state) { args.rval().setUndefined(); return true; }
-  auto pending = std::move(state->pendingImages);
-  state->pendingImages.clear();
-  for (auto& item : pending) {
-    if (JS_IsExceptionPending(cx)) break;
-    ImageSourceChanged(*state, item.key);
+  // An image stays listed until the batch is done: ReclaimPending keeps the
+  // node of a listed image, and one script never held has nothing else.
+  for (size_t i = 0; i < state->pendingImages.size() && !JS_IsExceptionPending(cx); ++i) {
+    const NodeKey key = state->pendingImages[i].key;
+    ImageSourceChanged(*state, key);
   }
+  state->pendingImages.clear();
   if (JS_IsExceptionPending(cx)) return false;
   args.rval().setUndefined();
   return true;
 }
-void QueueImageSourceImpl(State& state, NodeKey key) {
+// Whether `key` is an HTMLImageElement, and the document it belongs to.
+bool ReadImage(const State& state, NodeKey key, NodeKey* document) {
   NodeSnapshot node;
-  if (state.model.Inspect(key, &node).code != ErrorCode::None ||
-      std::strcmp(node.interface_name, "HTMLImageElement") != 0 ||
-      !Same(node.owner_document, state.main))
-    return;
+  if (state.model.Inspect(key, &node, Model::kInspectNames).code != ErrorCode::None ||
+      std::strcmp(node.interface_name, "HTMLImageElement") != 0)
+    return false;
+  *document = node.owner_document;
+  return true;
+}
+// Lists one image; the first of a batch posts the task that runs them all.
+void ListImage(State& state, NodeKey key) {
   Wrapper* existing = state.Find(key);
   for (auto& pending : state.pendingImages) {
     if (Same(pending.key, key)) {
@@ -69,6 +75,10 @@ void QueueImageSourceImpl(State& state, NodeKey key) {
   state.pendingImages.push_back(std::move(item));
   if (state.pendingImages.size() != 1) return;
   JSContext* cx = state.cx;
+  // The task belongs to this document's realm, whichever realm's setter or
+  // appendChild got here: it is dropped with the document and never runs on a
+  // freed State.
+  JSAutoRealm realm(cx, state.page);
   JS::RootedFunction fn(cx, js::NewFunctionWithReserved(cx, RunImageSourceTask, 0, 0,
                                                         "Image source task"));
   if (!fn) {
@@ -111,7 +121,36 @@ void ImageLoaded(void* raw, const ImageLoadOutcome& outcome) {
   (void)entry->owner->interaction.Fire(image, outcome.loaded ? "load" : "error", false, false);
 }
 }
-void QueueImageSource(State& state, NodeKey key) { QueueImageSourceImpl(state, key); }
+// A src change. A document without a browsing context (template content,
+// DOMParser, createHTMLDocument) loads no images.
+void QueueImageSource(State& state, NodeKey key) {
+  NodeKey document;
+  if (ReadImage(state, key, &document) && Same(document, state.main)) ListImage(state, key);
+}
+// Adopted images, as Firefox's HTMLImageElement::NodeInfoChanged: a document
+// that loads images loads the source again, whatever became of it before -
+// `template.content.cloneNode(true)` with a src set on the copy starts here.
+// Any other document queues nothing, and a task still queued from the old
+// document fails there (ImageSourceChanged).
+void AdoptImageSources(State& state, State& source,
+                       const std::vector<std::pair<NodeKey, NodeKey>>& pairs) {
+  for (const auto& [from, to] : pairs) {
+    bool queued = false;
+    for (auto it = source.pendingImages.begin(); it != source.pendingImages.end(); ++it) {
+      if (!Same(it->key, from)) continue;
+      source.pendingImages.erase(it);
+      queued = true;
+      break;
+    }
+    NodeKey document;
+    std::optional<DomString> src;
+    if (!ReadImage(state, to, &document)) continue;
+    if (!queued && (!Same(document, state.main) ||
+                    state.model.GetAttribute(to, u"src", &src).code != ErrorCode::None || !src))
+      continue;
+    ListImage(state, to);
+  }
+}
 void OrphanImageRequests(State& state, bool settle) {
   for (ImageRequest* request : state.imageRequests) {
     // A retired document's fetch is cancelled: the element is complete
@@ -129,15 +168,16 @@ void OrphanImageRequests(State& state, bool settle) {
   state.imageLoadBlockers = 0;
 }
 void ImageSourceChanged(State& state, NodeKey key) {
-  NodeSnapshot node;
-  if (state.model.Inspect(key, &node).code != ErrorCode::None ||
-      std::strcmp(node.interface_name, "HTMLImageElement") != 0 ||
-      !Same(node.owner_document, state.main))
-    return;
+  NodeKey owner;
+  if (!ReadImage(state, key, &owner)) return;
+  // Queued by this document and since adopted by one that loads no images:
+  // the load fails without a fetch (nsImageLoadingContent::LoadImage).
+  const bool active = Same(owner, state.main);
   JSContext* cx = state.cx;
   JSAutoRealm realm(cx, state.page);
   JS::RootedValue element(cx);
-  if (!state.Wrap(key, &element)) return;
+  // Null: the node was released (WrapLocal).
+  if (!state.Wrap(key, &element) || !element.isObject()) return;
   JS::RootedObject object(cx, &element.toObject());
   Wrapper* entry = state.Find(object);
   if (!entry) return;
@@ -158,8 +198,8 @@ void ImageSourceChanged(State& state, NodeKey key) {
   JS::RootedValue base(cx), source(cx);
   // Firefox does not resolve src="" against the document. The original async
   // port delivers this empty-URL failure as a later error event without a fetch.
-  if (!src->empty() &&
-      state.model.InspectDocument(node.owner_document, &document).code == ErrorCode::None &&
+  if (active && !src->empty() &&
+      state.model.InspectDocument(owner, &document).code == ErrorCode::None &&
       (document.url ? Value(cx, DomStringView(*document.url), &base) : state.environment.URL(&base)) &&
       Value(cx, DomStringView(*src), &source)) {
     JS::RootedString baseString(cx, base.toString()), sourceString(cx, source.toString());
@@ -168,13 +208,12 @@ void ImageSourceChanged(State& state, NodeKey key) {
         ReadHyperlink(raw, referer, HyperlinkField::Href, &href).code != ErrorCode::None)
       href.clear();
   }
-  if (JS_IsExceptionPending(cx)) return;
+  if (JS_IsExceptionPending(cx)) { entry->imageComplete = true; return; }
   // An inactive (retired) document loads no image and fires nothing.
   if (!state.imageLoad) { entry->imageComplete = true; return; }
-  const bool blocking = Same(node.owner_document, state.main);
-  auto* request = new ImageRequest(&state, object, entry->imageGeneration, blocking);
+  auto* request = new ImageRequest(&state, object, entry->imageGeneration, active);
   state.imageRequests.push_back(request);
-  if (blocking) ++state.imageLoadBlockers;
+  if (active) ++state.imageLoadBlockers;
   state.imageLoad(state.imageLoadContext, href, referer, &ImageLoaded, request);
 }
 }

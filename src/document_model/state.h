@@ -95,6 +95,10 @@ struct CustomElementsRegistry {
 // `wrappers` list, so Find can trust the object's slot 0 and still miss a
 // record that exists but is not on that list yet.
 struct ImageRequest;
+// An <img> whose image task has not run yet. The task holds the element, as
+// Firefox's ImageLoadTask does: a script's wrapper is rooted, so a dropped
+// `(new Image()).src = url` is still fetched and fires its event, and
+// ReclaimPending keeps the node of a listed image that has no wrapper.
 struct PendingImage {
   NodeKey key;
   std::unique_ptr<JS::PersistentRootedObject> image;
@@ -516,6 +520,7 @@ void NotifyStyleMutation(void*, NodeKey, MutationKind, DomStringView, DomStringV
                          const DomString*);
 void ImageSourceChanged(State&, NodeKey);
 void QueueImageSource(State&, NodeKey);
+void AdoptImageSources(State& state, State& source, const std::vector<std::pair<NodeKey, NodeKey>>&);
 void CanvasDimensionChanged(State&, NodeKey, DomStringView name);
 // Releases the element roots of in-flight image fetches; a later completion
 // only frees its request.

@@ -219,7 +219,11 @@ bool RangeInsertNode(State& state, Range& range, JS::HandleValue nodeValue) {
   const uint32_t inserted_count = value.kind == NodeKind::DocumentFragment
       ? uint32_t(value.child_count) : 1u;
   new_offset += inserted_count;
-  if (!state.Check(state.model.Insert(parent, node, reference))) return false;
+  // A node of another document is adopted, and its wrappers follow it, as in insertBefore.
+  std::vector<std::pair<NodeKey, NodeKey>> rekey;
+  const Status status = state.model.Insert(parent, node, reference, &rekey);
+  state.Rekey(rekey);
+  if (!state.Check(status)) return false;
   if (was_collapsed) range.end = BoundaryPoint{parent, new_offset};
   return true;
 }
