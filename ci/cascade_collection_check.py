@@ -312,15 +312,17 @@ def test_speed():
                     })()"""
                 )
             )
-        gcs_med = round(statistics.median(c for c, _ in gcs_samples), 2)
-        warm_med = round(statistics.median(w for _, w in gcs_samples), 2)
-        gcs_ratio = round(gcs_med / max(warm_med, 1.0), 2)
+        # The best runs: a busy runner only adds time, and the medians of a build without the rule index
+        # and of one with it overlap on GitHub's Windows runner.
+        gcs_best = round(min(c for c, _ in gcs_samples), 2)
+        warm_best = round(min(w for _, w in gcs_samples), 2)
+        gcs_ratio = round(gcs_best / max(warm_best, 1.0), 2)
         col_med = round(statistics.median(col_samples), 2)
-        print(f"     getComputedStyle x500 (cold revision): {gcs_med} ms, cached: {warm_med} ms (median of 5)")
+        print(f"     getComputedStyle x500 (cold revision): {gcs_best} ms, cached: {warm_best} ms (best of 5)")
         print(f"     live HTMLCollections + setAttribute x200 (1500 rows): {col_med} ms (median of 5)")
         # A ratio against cached reads in the same context, not wall time: runners
         # differ by more than the cascade speedup. Before the rule index: ~11x.
-        check("getComputedStyle x500 stays fast", gcs_ratio < 8, f"{gcs_med} ms, {gcs_ratio}x cached")
+        check("getComputedStyle x500 stays fast", gcs_ratio < 8, f"{gcs_best} ms, {gcs_ratio}x cached")
         check("live HTMLCollection reads across 200 unrelated setAttributes stay sub-15ms", col_med < 15, f"{col_med} ms")
 
 
