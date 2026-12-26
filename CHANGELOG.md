@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Large pages in an `Engine` session (#55, PR #56 by ladydd): a session's JavaScript heap stopped at 32 MiB, where a
+  `Context` has Firefox's limit of 4 GiB. A page such as it.louisvuitton.com ran out of memory there and never
+  hydrated; it now loads in a session as it does in a `Context`.
+- An image that script drops before its load starts (`(new Image()).src = url`, the tracking pixel pattern) is
+  fetched and fires `load` or `error` after a collection, as in Firefox. It was lost, or the next `advance()` raised
+  `NotFoundError: Node does not exist` (#55, PR #56).
+- Images follow Firefox when they change document: template content, `DOMParser` and `createHTMLDocument()`
+  documents load none, and an image moved from one into the page loads there, whether it arrives through `append`,
+  `adoptNode`, `Range.insertNode` or `Range.surroundContents`. `template.content.cloneNode(true)` with a `src` set
+  on the copy raised `NotFoundError` before (`ci/engine_gc_image_oom_check.py`).
+- An image task queued for a removed iframe through another realm's setter no longer runs on the frame's freed
+  document, which could crash js.exe.
+- `Range.insertNode` and `Range.surroundContents` accept a node of another document and keep its identity;
+  `surroundContents` raised `NotFoundError` for one.
+- A request on an exhausted heap gets a reply with its own id and "out of memory", and `collect_garbage()` and
+  `close()` still work; it used to end in `invalid ruyijs response identity` or a closed pipe (#55, PR #56).
+- When a request ends with more than 64 uncaught errors or rejections, the error raised is the first one with its
+  stack, not `Request exceeds the 64 exception capture limit` (#55, PR #56).
+
 ## [0.4.5] - 2026-11-26
 
 ### Fixed
