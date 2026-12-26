@@ -55,17 +55,42 @@ static bool Failure(JSContext* cx, JS::MutableHandleValue value) {
 
 bool Reply(JSContext* cx, JS::HandleObject codec, JS::HandleValue id,
                   bool success, JS::MutableHandleValue value, Checkpoint checkpoint,
-                  ExceptionCapture& errors, std::string* frame, bool* delivered) {
+                  ExceptionCapture& errors, std::string* frame, bool* delivered,
+                  const std::string& rawIdJson, const ExceptionReport* fallbackError) {
+  auto emitFallback = [&]() {
+    ExceptionReport report;
+    if (errors.failed()) report = errors.report();
+    else if (fallbackError) report = *fallbackError;
+    else report = CaptureFailureReport(cx);
+    JS_ClearPendingException(cx);
+    *frame = EncodeFallbackErrorFrame(rawIdJson, report);
+    if (delivered) *delivered = false;
+    return true;
+  };
+  if (fallbackError && !success) {
+    JS_ClearPendingException(cx);
+    bool dummy = true;
+    (void)errors.Finish(value, &dummy);
+    JS_ClearPendingException(cx);
+    return emitFallback();
+  }
   if (!errors.Finish(value, &success) ||
-      !EncodeReply(cx, codec, id, success, value, frame, &success)) return false;
+      !EncodeReply(cx, codec, id, success, value, frame, &success))
+    return emitFallback();
   checkpoint(cx);
   bool serialized = true;
-  if (!errors.Finish(value, &serialized)) return false;
-  if (!serialized && !EncodeReply(cx, codec, id, false, value, frame, &success)) return false;
+  if (!errors.Finish(value, &serialized)) return emitFallback();
+  if (!serialized && !EncodeReply(cx, codec, id, false, value, frame, &success))
+    return emitFallback();
   if (frame->size() > Pipe::kMaxFrame) {
     JS_ReportErrorASCII(cx, "Result exceeds 16 MiB protocol limit");
-    if (!Failure(cx, value) || !EncodeReply(cx, codec, id, false, value, frame, &success))
-      return false;
+    if (!Failure(cx, value) || !EncodeReply(cx, codec, id, false, value, frame, &success)) {
+      ExceptionReport limitReport{"Error", "Result exceeds 16 MiB protocol limit", ""};
+      JS_ClearPendingException(cx);
+      *frame = EncodeFallbackErrorFrame(rawIdJson, limitReport);
+      if (delivered) *delivered = false;
+      return true;
+    }
   }
   if (delivered) *delivered = success;
   return true;

@@ -129,7 +129,7 @@ void SourceChanged(void* context, DocumentId document, NodeKey key, DomStringVie
                    DomStringView namespace_uri, const DomString* old) {
   State& state = *static_cast<State*>(context);
   EventHandlerAttributeChanged(state, key, name);
-  if (name == DomStringView(u"src")) QueueImageSource(state, key);
+  if (namespace_uri.empty() && name == DomStringView(u"src")) QueueImageSource(state, key);
   if (namespace_uri.empty()) CanvasDimensionChanged(state, key, name);
   if (namespace_uri.empty()) CustomElementAttributeChanged(state, key, name, old);
   if (document != state.main.document) return;

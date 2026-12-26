@@ -23,12 +23,15 @@ ExceptionCapture::~ExceptionCapture() { activeCapture = previous_; }
 void ExceptionCapture::BeginRequest() {
   failed_ = false;
   exceptionCount_ = 0;
+  rejectionOverflow_ = nullptr;
   report_ = ExceptionReport();
 }
 
 void ExceptionCapture::Overflow(const char* message) {
-  failed_ = true;
-  report_ = {"RangeError", message, ""};
+  if (!failed_) {
+    failed_ = true;
+    report_ = {"RangeError", message, ""};
+  }
 }
 
 void ExceptionCapture::Record(JS::HandleValue value, JS::HandleObject stack, bool notify) {
@@ -55,9 +58,9 @@ void ExceptionCapture::CapturePending() {
   JS::ExceptionStack exception(cx_);
   if (JS::StealPendingExceptionStack(cx_, &exception)) {
     Record(exception.exception(), exception.stack(), true);
-  } else {
+  } else if (!failed_) {
     failed_ = true;
-    report_ = {"InternalError", "Exception capture allocation failed", ""};
+    report_ = {"Error", "out of memory", ""};
   }
   JS_ClearPendingException(cx_);
 }
@@ -77,7 +80,8 @@ void ExceptionCapture::TrackRejection(
   }
   if (index < rejectionCount_) return;
   if (rejectionCount_ == kLimit) {
-    Overflow("Request exceeds the 64 pending promise rejection limit");
+    if (!rejectionOverflow_)
+      rejectionOverflow_ = "Request exceeds the 64 pending promise rejection limit";
     return;
   }
   rejections_[rejectionCount_++] = promise;
@@ -97,6 +101,8 @@ bool ExceptionCapture::Finish(JS::MutableHandleValue value, bool* success) {
     rejections_[index] = nullptr;
   }
   rejectionCount_ = 0;
+  if (!failed_ && rejectionOverflow_) Overflow(rejectionOverflow_);
+  rejectionOverflow_ = nullptr;
   if (!failed_) return true;
   *success = false;
   return CreateExceptionValue(cx_, report_, value);
@@ -108,14 +114,23 @@ bool CaptureOperationFailure(JSContext* cx) {
   return true;
 }
 
-bool FormatOperationFailure(JSContext* cx, JS::MutableHandleValue value) {
+ExceptionReport CaptureFailureReport(JSContext* cx) {
   ExceptionReport report = {
       "ExecutionTerminated", "JavaScript execution terminated", ""};
   if (JS_IsExceptionPending(cx)) {
     JS::ExceptionStack exception(cx);
-    if (!JS::StealPendingExceptionStack(cx, &exception)) return false;
-    report = DescribeException(cx, exception.exception(), exception.stack());
+    if (JS::StealPendingExceptionStack(cx, &exception)) {
+      report = DescribeException(cx, exception.exception(), exception.stack());
+    } else {
+      JS_ClearPendingException(cx);
+      report = {"Error", "out of memory", ""};
+    }
   }
+  return report;
+}
+
+bool FormatOperationFailure(JSContext* cx, JS::MutableHandleValue value) {
+  ExceptionReport report = CaptureFailureReport(cx);
   return CreateExceptionValue(cx, report, value);
 }
 

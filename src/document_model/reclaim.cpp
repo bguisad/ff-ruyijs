@@ -135,6 +135,12 @@ void State::ReclaimPending() {
   std::set<NodeKey, NodeKeyLess> templateKept;
   std::vector<NodeKey> templateCandidates;
   if (!DocumentReachability(*this, &templateKept, &templateCandidates)) return;
+  for (const PendingImage& pending : pendingImages) {
+    NodeKey root;
+    bool connected = false;
+    if (model.Root(pending.key, &root, &connected).code == ErrorCode::None && !connected)
+      tried.insert(root);
+  }
   const auto release = [&](NodeKey key) {
     NodeKey root;
     bool connected = false;

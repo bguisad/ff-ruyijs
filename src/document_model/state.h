@@ -95,6 +95,10 @@ struct CustomElementsRegistry {
 // `wrappers` list, so Find can trust the object's slot 0 and still miss a
 // record that exists but is not on that list yet.
 struct ImageRequest;
+struct PendingImage {
+  NodeKey key;
+  std::unique_ptr<JS::PersistentRootedObject> image;
+};
 struct SvgViewCache;
 struct Wrapper {
   NodeKey key;
@@ -271,7 +275,7 @@ struct State {
   // In-flight image fetches of this realm (html_image_load.cpp); ~State orphans
   // them. The blocker count covers those whose node document is `main`.
   std::vector<ImageRequest*> imageRequests;
-  std::vector<NodeKey> pendingImageKeys;
+  std::vector<PendingImage> pendingImages;
   uint32_t imageLoadBlockers = 0;
   // Reports one access to an install-registered member of this owner.
   void Observe(const char* iface, const char* member, int type) const {

@@ -43,6 +43,8 @@ class ExceptionCapture {
   void SetNativeExceptionReader(NativeExceptionReader reader) { nativeReader_ = reader; }
   NativeExceptionReader nativeReader() const { return nativeReader_; }
   void SetSink(ExceptionSink sink, void* context) { sink_ = sink; sinkContext_ = context; }
+  bool failed() const { return failed_; }
+  const ExceptionReport& report() const { return report_; }
 
  private:
   static constexpr size_t kLimit = 64;
@@ -52,6 +54,7 @@ class ExceptionCapture {
   size_t rejectionCount_ = 0;
   size_t exceptionCount_ = 0;
   bool failed_ = false;
+  const char* rejectionOverflow_ = nullptr;
   ExceptionReport report_;
   NativeExceptionReader nativeReader_ = nullptr;
   ExceptionSink sink_ = nullptr;
@@ -61,6 +64,7 @@ class ExceptionCapture {
 };
 
 bool CaptureOperationFailure(JSContext* cx);
+ExceptionReport CaptureFailureReport(JSContext* cx);
 bool FormatOperationFailure(JSContext* cx, JS::MutableHandleValue value);
 bool CaptureShellException(JSContext* cx);
 bool CapturePromiseRejection(JSContext* cx, JS::HandleObject promise,

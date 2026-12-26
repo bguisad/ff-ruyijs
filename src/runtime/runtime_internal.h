@@ -23,9 +23,16 @@ bool Serve(JSContext* cx, TopLevel& top, JS::HandleObject codec,
            EnvironmentControl& environment, SchedulingControl& scheduling,
            ResourceControl& resources, ConsoleControl& console, PageLoad& pages,
            ApiMonitor& monitor);
+std::string ExtractRequestIdJson(const std::string& frame);
+std::string ExtractRequestOp(const std::string& frame);
+std::string EncodeFallbackErrorFrame(const std::string& idJson,
+                                     const ExceptionReport& report);
+std::string EncodeFallbackOkUndefinedFrame(const std::string& idJson);
 bool Reply(JSContext* cx, JS::HandleObject codec, JS::HandleValue id,
            bool success, JS::MutableHandleValue value, Checkpoint checkpoint,
-           ExceptionCapture& errors, std::string* frame, bool* delivered = nullptr);
+           ExceptionCapture& errors, std::string* frame, bool* delivered = nullptr,
+           const std::string& rawIdJson = "null",
+           const ExceptionReport* fallbackError = nullptr);
 bool Command(JSContext* cx, JS::HandleObject page, JS::HandleObject codec,
              const char* source, size_t length, const char* filename,
              Checkpoint checkpoint, ExceptionCapture& errors);

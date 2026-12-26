@@ -20,6 +20,7 @@ SESSION_THREADS = """\
 struct RuyijsSessionInput {
   JSRuntime* parentRuntime;
   JS::ContextOptions options;
+  uint32_t maxHeapBytes;
   ruyijs::SessionRecord* record;
 };
 
@@ -47,6 +48,10 @@ static void RuyijsSessionMain(RuyijsSessionInput input) {
   }
   if (ready) {
     JS::ContextOptionsRef(cx) = input.options;
+    // Match standalone Context() / Firefox (SetContextGCOptions sets
+    // JSGC_MAX_BYTES to 0xffffffff, or whatever --gc-param=maxBytes requested).
+    JS_SetGCParameter(cx, JSGC_MAX_BYTES,
+                      input.maxHeapBytes ? input.maxHeapBytes : 0xffffffffu);
     JS_SetNativeStackQuota(cx, 128 * sizeof(size_t) * 1024);
     JS_SetTrustedPrincipals(cx, &ShellPrincipals::fullyTrusted);
     JS_SetSecurityCallbacks(cx, &ShellPrincipals::securityCallbacks);
@@ -98,7 +103,10 @@ static void* RuyijsStartSession(JSContext* cx, ruyijs::SessionRecord* record) {
   if (!thread) {
     return nullptr;
   }
-  RuyijsSessionInput input{JS_GetRuntime(cx), JS::ContextOptionsRef(cx), record};
+  uint32_t maxHeapBytes = JS_GetGCParameter(cx, JSGC_MAX_BYTES);
+  if (!maxHeapBytes) maxHeapBytes = 0xffffffffu;
+  RuyijsSessionInput input{JS_GetRuntime(cx), JS::ContextOptionsRef(cx),
+                           maxHeapBytes, record};
   if (!thread->init(RuyijsSessionMain, std::move(input))) {
     js_delete(thread);
     return nullptr;
